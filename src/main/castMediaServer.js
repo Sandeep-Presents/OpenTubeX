@@ -6,6 +6,7 @@ import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import { rewriteCastDash, rewriteCastHls, hlsExtension, MAX_MANIFEST_SIZE, MAX_CAST_SUBTITLE_BYTES, MIN_RESOURCE_GRACE_MS, hlsResourceGrace, dashResourceGrace } from '../castManifestRewrite.js'
 import { isNonPublicNetworkAddress } from './utils.js'
 import { getInlineCastManifestType } from '../castManifest.js'
+import { srtToWebVtt } from '../youtubeSubtitle.js'
 export { rewriteCastDash, rewriteCastHls, MAX_CAST_SUBTITLE_BYTES } from '../castManifestRewrite.js'
 
 const MAX_RESOURCES = 65_536
@@ -226,6 +227,7 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
       let upstream
       let url
       let manifest = false
+      let srt = false
       if (/^data:/i.test(resource.urls[0])) {
         if (match[2] !== 'media') throw new Error('Invalid Cast resource path')
         data = decodeURIComponent(resource.urls[0].slice(resource.urls[0].indexOf(',') + 1))
@@ -239,6 +241,8 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
           let attemptTimeout
           try {
             url = httpUrl(candidate)
+            // Receivers only read WebVTT, see `toTimedAutomaticCaptionUrl`. Converting needs the whole SRT.
+            srt = contentType === 'text/vtt' && url.searchParams.get('fmt') === 'srt'
             let path = match[2]
             const queryStart = path.indexOf('?')
             const hls = ['application/x-mpegurl', 'application/vnd.apple.mpegurl'].includes(resource.contentType) ||
@@ -268,7 +272,7 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
               if (!addresses) throw new Error('Unsupported Cast resource destination')
               const headers = new Headers(getHeaders(url.href) ?? {})
               headers.set('Accept-Encoding', 'identity')
-              if (request.headers.range) headers.set('Range', request.headers.range)
+              if (request.headers.range && !srt) headers.set('Range', request.headers.range)
               upstream = await fetchMedia(url.href, { headers, signal, redirect: 'manual', method: request.method, addresses })
               const location = upstream.headers.get('location')
               if (![301, 302, 303, 307, 308].includes(upstream.status) || !location) break
@@ -290,13 +294,14 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
         if (url.pathname.endsWith('.mpd')) contentType = 'application/dash+xml'
         if (/\.m3u8$/i.test(url.pathname)) contentType = 'application/x-mpegurl'
         manifest = ['application/dash+xml', 'application/x-mpegurl', 'application/vnd.apple.mpegurl'].includes(contentType)
-        if (upstream.ok && request.method !== 'HEAD' && manifest) {
-          if (Number(upstream.headers.get('content-length')) > MAX_MANIFEST_SIZE) throw new Error('Cast manifest is too large')
+        if (upstream.ok && request.method !== 'HEAD' && (manifest || srt)) {
+          const limit = srt ? MAX_CAST_SUBTITLE_BYTES : MAX_MANIFEST_SIZE
+          if (Number(upstream.headers.get('content-length')) > limit) throw new Error('Cast manifest is too large')
           data = ''
           const decoder = new TextDecoder()
           for await (const chunk of upstream.body) {
             data += decoder.decode(chunk, { stream: true })
-            if (data.length > MAX_MANIFEST_SIZE) throw new Error('Cast manifest is too large')
+            if (data.length > limit) throw new Error('Cast manifest is too large')
           }
           data += decoder.decode()
         }
@@ -311,7 +316,7 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
         const registerResource = (value, type, variables, context) => register(value, type, variables, context, references)
         if (isManifest) collectExpiredResources()
         const rewritten = contentType === 'text/vtt'
-          ? data
+          ? srt ? srtToWebVtt(data) : data
           : dash
             ? rewriteCastDash(data, url?.href, registerResource, resource.dashContext, attributes => { dashAttributes = attributes }, rewriteOptions)
             : rewriteCastHls(data, url?.href ?? resource.urls[0], registerResource, resource.hlsVariables)
@@ -343,7 +348,7 @@ export function createCastMediaServer(source, deviceAddress, token, getHeaders =
       const headers = { ...cors, 'content-type': contentType ?? 'application/octet-stream' }
       if (date) headers.date = date
       const encoded = upstream.headers.get('content-encoding') && upstream.headers.get('content-encoding') !== 'identity'
-      for (const name of encoded || manifest ? [] : ['content-length', 'content-range', 'accept-ranges']) {
+      for (const name of encoded || manifest || srt ? [] : ['content-length', 'content-range', 'accept-ranges']) {
         const value = upstream.headers.get(name)
         if (value) headers[name] = value
       }
